@@ -1,0 +1,62 @@
+# filepath: docker-compose.yml 终端运行 docker-compose up -d
+version: '3.8'
+
+services:
+  # 1. 你的原生图床状态机 (保持不变)
+  agent-redis:
+    image: redis/redis-stack-server:latest
+    container_name: agent-redis
+    ports:
+      - "6379:6379"
+      - "8001:8001"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+
+  # 2. 🎯 新增：用于测试 MCP 连通性的企业级数据库靶场
+  mock-postgres:
+    image: postgres:15-alpine
+    container_name: mock-postgres
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: adminpassword
+      POSTGRES_DB: enterprise_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+    # 3. 🎯 新增：Qdrant 向量记忆中枢
+  agent-qdrant:
+    image: qdrant/qdrant:latest
+    container_name: agent-qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  pg_data:
+  qdrant_data: # 🎯 新增：持久化向量数据
+
+#休眠
+#docker-compose stop
+#唤醒
+#docker-compose start
+
+#  终端运行 docker-compose up -d(新拉起数据库)
+# # 查看运行状态
+# docker ps
+
+# # 停止服务(毁灭)
+# docker-compose down
+# # 停止并清空所有数据库数据（卷一并删除）
+# docker-compose down -v
+# # 查看实时日志
+# docker-compose logs -f
+
+#仓库可视化 DBeaver 连接数据库
