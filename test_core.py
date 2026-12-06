@@ -1,192 +1,182 @@
-import ast
-import json
-import re
-from typing import Dict, Any, List
+"""Regression tests exercise production entry points without model billing."""
+import os
+import shutil
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from uuid import uuid4
 
-# ==========================================
-# 1. 状态管理与自定义异常定义 (State & Exceptions)
-# ==========================================
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
-class LoopFuseException(Exception):
-    """
-    保险丝异常：当 Agent 执行循环达到最大次数时抛出，强制熔断防止死循环。
-    """
-    def __init__(self, message: str, partial_state: Dict[str, Any]):
-        super().__init__(message)
-        self.partial_state = partial_state
+from src.core.graph import build_graph, task_config, task_dir
+from src.core.mcp_gateway import mcp_gateway
+from src.memory.context_trim import trim_output
+from src.tools.data_loader import get_dataset_schema
+from src.tools.python_repl import execute_python_code
+from src.utils.json_parser import DefensiveParsingException, parse_defensive_json
+from src.utils.sql_policy import MCPError, ReadOnlyViolation, validate_read_only
 
-def create_initial_state(max_iterations: int = 5) -> Dict[str, Any]:
-    """
-    强状态隔离设计：初始化 AgentState。
-    完全解耦历史对话 (chat_history) 与当前单次任务思考轨迹 (agent_scratchpad)。
-    """
-    return {
-        "chat_history": [],            
-        "agent_scratchpad": [],        
-        "max_iterations": max_iterations, 
-        "current_step": 0              
-    }
 
-# ==========================================
-# 2. 防御性解析层 (Defensive Parsing)
-# ==========================================
+class CoreTests(unittest.TestCase):
+    def test_json_contract(self):
+        self.assertEqual(parse_defensive_json('```json\n{"code":"print({})"}\n```')["code"], "print({})")
+        for response in ('[]', '{}{}', ''):
+            with self.assertRaises(DefensiveParsingException):
+                parse_defensive_json(response)
 
-class DefensiveParser:
-    @staticmethod
-    def extract_and_parse_json(llm_output: str) -> Dict[str, Any]:
-        """
-        防御性解析器：处理带有 Markdown 代码块及无用前后缀的大模型输出。
-        """
-        # 寻找大括号的绝对边界，剔除所有外部噪音与 Markdown 标记
-        start_idx = llm_output.find('{')
-        end_idx = llm_output.rfind('}')
-        
-        if start_idx != -1 and end_idx != -1:
-            json_str = llm_output[start_idx:end_idx+1]
-        else:
-            raise ValueError("LLM Output does not contain valid JSON dictionary markers '{}'.")
-            
-        try:
-            return json.loads(json_str)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Failed to parse cleansed JSON string. Error: {str(e)}\nTarget string: {json_str}")
+    def test_context_retains_exception_at_tail(self):
+        output = trim_output("start" + "x" * 5000 + "KeyError: Age")
+        self.assertTrue(output.startswith("start"))
+        self.assertTrue(output.endswith("KeyError: Age"))
+        self.assertLess(len(output), 2100)
 
-# ==========================================
-# 3. 零信任安全沙箱层 (Zero-Trust Sandbox)
-# ==========================================
+    def test_select_contract(self):
+        validate_read_only("WITH test AS (SELECT 1) SELECT * FROM test")
+        with self.assertRaises(ReadOnlyViolation):
+            validate_read_only("UPDATE company_staff SET salary = 0")
+        with self.assertRaises(ReadOnlyViolation):
+            validate_read_only("SELECT 1; SELECT 2")
 
-class SecuritySandbox:
-    BLACKLIST = {'os', 'sys', 'subprocess', 'eval', 'exec', 'open', 'shutil'}
 
-    @classmethod
-    def check_ast_safety(cls, code: str) -> bool:
-        """
-        利用 AST 静态语法树进行前置扫描，拦截高危指令。
-        """
-        try:
-            tree = ast.parse(code)
-        except SyntaxError as e:
-            raise ValueError(f"Syntax Error in generated code: {str(e)}")
+@unittest.skipUnless(os.getenv("DATAAGENT_INTEGRATION"), "requires local Docker and PostgreSQL")
+class ServiceTests(unittest.TestCase):
+    def test_mcp_returns_real_rows_and_raises_real_query_error(self):
+        tables = mcp_gateway.get_available_tables()
+        self.assertIn("company_staff", tables)
+        self.assertEqual(int(mcp_gateway.execute_query("SELECT count(*) FROM company_staff")[0]["count"]), 100)
+        with self.assertRaises(MCPError):
+            mcp_gateway.execute_query("SELECT no_such_column FROM company_staff")
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import) or isinstance(node, ast.ImportFrom):
-                names = [n.name for n in node.names] if isinstance(node, ast.Import) else [node.module]
-                for name in names:
-                    if name and any(name.startswith(b) for b in cls.BLACKLIST):
-                        raise PermissionError(f"AST Interceptor: Blacklisted module import detected -> '{name}'")
-            
-            elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in cls.BLACKLIST:
-                    raise PermissionError(f"AST Interceptor: Blacklisted function call detected -> '{node.func.id}'")
-        
-        return True
+    def test_python_container_uses_real_csv_and_has_timeout(self):
+        with TemporaryDirectory() as directory:
+            data = Path(directory)
+            (data / "input.csv").write_text("column\n5\n7\n", encoding="utf-8")
+            result = execute_python_code(
+                "import pandas as pd\nprint(pd.read_csv('data/input.csv').column.sum())", data,
+            )
+            self.assertEqual((result["status"], result["output"]), ("success", "12"))
+            self.assertEqual(execute_python_code("import os", data)["status"], "blocked")
+            self.assertEqual(execute_python_code("while True: pass", data, timeout=3)["status"], "timeout")
 
-    @classmethod
-    def execute(cls, code: str) -> str:
-        """
-        沙箱执行器。执行前强制调用 AST 校验。
-        """
-        cls.check_ast_safety(code)
-        return "Execution Success."
+    def test_real_executor_and_graph_repair_resume(self):
+        thread = uuid4().hex
+        config = task_config(thread)
+        directory = task_dir(thread)
+        data = directory / "data"
+        data.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, directory)
+        (data / "input.csv").write_text("value\n5\n7\n", encoding="utf-8")
+        graph = build_graph(InMemorySaver())
+        from json import dumps
 
-# ==========================================
-# 4. 核心执行引擎 (Core Agent Engine)
-# ==========================================
+        decisions = [
+            {"action": "python_repl", "code": "import os"},
+            {"action": "python_repl", "code": "import pandas as pd\nprint(pd.read_csv('data/input.csv')['wrong'].sum())"},
+            {"action": "python_repl", "code": "import pandas as pd\nprint(pd.read_csv('data/input.csv')['value'].sum())"},
+        ]
+        with patch("src.core.graph.PlannerAgent") as planner, patch("src.core.graph.CoderAgent") as coder, \
+                patch("src.core.graph.CriticAgent") as critic, patch("src.core.graph.ReporterAgent") as reporter:
+            planner.return_value.run.return_value = '{"action":"plan_created","plan":["对 value 求和"]}'
+            coder.return_value.run.side_effect = [dumps(item) for item in decisions]
+            # A successful model verdict must not override the failed Python exit status.
+            critic.return_value.run.return_value = '{"action":"approve","feedback":"检查 value 列。","task_complete":true}'
+            reporter.return_value.run.return_value = "# 总和\n12"
+            graph.invoke({
+                "user_query": "对 value 求和",
+                "dataset_schema": get_dataset_schema(data / "input.csv"),
+                "data_source": "file",
+            }, config)
+            self.assertTrue(graph.get_state(config).interrupts)
+            self.assertEqual(coder.return_value.run.call_count, 1)
+            result = graph.invoke(Command(resume="使用 pandas 与 value 列。"), config)
+        self.assertEqual(result["task_status"], "completed")
+        self.assertEqual(result["correction_count"], 1)
+        self.assertEqual(result["execution_result"], "12")
+        self.assertTrue(Path(result["file_artifacts"][-1]).is_file())
 
-class AgentCoreEngine:
-    def __init__(self, state: Dict[str, Any]):
-        self.state = state
 
-    def run_agent_loop(self, mock_llm_outputs: List[str]) -> Dict[str, Any]:
-        """
-        核心执行循环，包含显式的 max_iterations 保险丝控制机制。
-        """
-        while True:
-            # 检查保险丝阈值，若超出则抛出异常并返回当前已有轨迹，严禁无限循环
-            if self.state["current_step"] >= self.state["max_iterations"]:
-                raise LoopFuseException(
-                    message=f"Agent Iteration Limit Reached ({self.state['max_iterations']}). Forcing safe shutdown.",
-                    partial_state=self.state
-                )
+@unittest.skipUnless(os.getenv("DATAAGENT_LIVE_TEST"), "requires local services and real LLM requests")
+class LiveWorkflowTests(unittest.TestCase):
+    def test_real_critic_repairs_failed_python(self):
+        from src.core.graph import get_app
 
-            if self.state["current_step"] < len(mock_llm_outputs):
-                llm_response = mock_llm_outputs[self.state["current_step"]]
-            else:
-                break
+        thread = f"live-repair-{uuid4().hex}"
+        config = task_config(thread)
+        data = task_dir(thread) / "data"
+        data.mkdir(parents=True)
+        source = data / "input.csv"
+        source.write_text("value\n5\n7\n", encoding="utf-8")
+        first_code = "import pandas as pd\nprint(pd.read_csv('data/input.csv')['incorrect'].sum())"
+        graph = get_app()
+        graph.update_state(config, {
+            "user_query": "读取 input.csv，打印 value 列的总和。",
+            "dataset_schema": get_dataset_schema(source, sandbox_path="data/input.csv"),
+            "data_source": "file",
+            "current_action": "python_repl", "current_code": first_code,
+            "current_step": 1, "steps_in_window": 1, "max_iterations": 4,
+            "agent_scratchpad": [{"role": "coder", "content": first_code}],
+        }, as_node="coder_node")
+        result = graph.invoke(None, config)
+        self.assertEqual(result.get("task_status"), "completed")
+        self.assertGreaterEqual(result.get("correction_count", 0), 1)
+        self.assertTrue(any("KeyError" in step["content"] for step in result["agent_scratchpad"]))
+        self.assertRegex(result["execution_result"], r"\b12\b")
+        print(f"Critic repair/checkpoint: {thread}")
 
-            self.state["agent_scratchpad"].append({"role": "llm", "content": llm_response})
+    def test_uploaded_excel_to_chart_and_report(self):
+        import pandas as pd
 
-            try:
-                parsed_action = DefensiveParser.extract_and_parse_json(llm_response)
-                
-                if parsed_action.get("action") == "python_repl":
-                    code = parsed_action.get("code", "")
-                    observation = SecuritySandbox.execute(code)
-                    self.state["agent_scratchpad"].append({"role": "tool_output", "content": observation})
-                else:
-                    self.state["agent_scratchpad"].append({"role": "tool_output", "content": "Action completed."})
+        from src.config import ROOT
+        from src.core.graph import get_app
 
-            except (ValueError, PermissionError) as e:
-                error_trace = f"Observation: ERROR -> {str(e)}"
-                self.state["agent_scratchpad"].append({"role": "tool_output", "content": error_trace})
+        thread = f"live-excel-{uuid4().hex}"
+        data = task_dir(thread) / "data"
+        data.mkdir(parents=True)
+        source = data / "input.xlsx"
+        pd.read_csv(ROOT / "data/company_staff.csv").to_excel(source, index=False)
+        state = get_app().invoke({
+            "user_query": "读取 Excel，按 department 统计人数与平均 salary，打印统计结果并保存平均薪资柱状图。",
+            "dataset_schema": get_dataset_schema(source, sandbox_path="data/input.xlsx"),
+            "data_source": "file",
+        }, task_config(thread))
+        self.assertEqual(state.get("task_status"), "completed")
+        self.assertTrue(any(Path(file).suffix == ".png" for file in state["file_artifacts"]))
+        self.assertTrue(any(Path(file).suffix == ".md" for file in state["file_artifacts"]))
+        print(f"Excel/checkpoint: {thread}")
 
-            self.state["current_step"] += 1
+    def test_postgres_pause_resume_and_report(self):
+        from langgraph.checkpoint.redis import RedisSaver
 
-        return self.state
+        from src.core.graph import get_app
+        from src.core.vector_memory import vector_memory_pool
 
-# ==========================================
-# 5. 测试验证模块 (Test Cases)
-# ==========================================
+        vector_memory_pool.sync_database_schema(mcp_gateway.get_full_schema_text())
+        self.assertIn("company_staff", vector_memory_pool.retrieve_schema("company_staff 部门薪资"))
+        thread = f"live-db-{uuid4().hex}"
+        config = task_config(thread)
+        query = "从 company_staff 查询各部门人数和平均 salary，用 Python 打印结果并绘制平均薪资柱状图。"
+        get_app().invoke({"user_query": query, "data_source": "database", "max_iterations": 1}, config)
+        with RedisSaver.from_conn_string(os.environ["REDIS_URL"]) as fresh_saver:
+            fresh_saver.setup()
+            graph = build_graph(fresh_saver)
+            paused = graph.get_state(config)
+            self.assertTrue(paused.interrupts)
+            self.assertEqual(paused.values["current_action"], "fetch_enterprise_data")
+            self.assertEqual(paused.values["execution_status"], "success")
+            self.assertEqual(paused.values["critic_verdict"], "approve")
+            directive = (
+                "数据已经拉取。请直接用 pandas.read_csv('data/query_1.csv')，"
+                "只导入 pandas 和 matplotlib.pyplot，打印部门统计并用 plt.savefig('data/chart.png') 保存图表。"
+            )
+            state = graph.invoke(Command(resume=directive, update={"max_iterations": 5}), config)
+        self.assertEqual(state.get("task_status"), "completed")
+        self.assertTrue(any(Path(file).suffix == ".png" for file in state["file_artifacts"]))
+        self.assertTrue(any(Path(file).suffix == ".md" for file in state["file_artifacts"]))
+        self.assertIn("company_staff", vector_memory_pool.retrieve_experience(query))
+        print(f"PostgreSQL/checkpoint: {thread}")
 
-def run_all_tests():
-    print("--- 启动核心模块验证测试 (Test Core) ---\n")
-
-    # [Test 1] 验证防御性 JSON 解析器 (已修复多行字符串渲染Bug)
-    print("-> Test 1: Defensive JSON Parsing")
-    dirty_json_str = (
-        "这是我的思考过程...\n"
-        "```json\n"
-        "{\n"
-        "    \"action\": \"python_repl\",\n"
-        "    \"code\": \"print('Hello Data Analysis')\"\n"
-        "}\n"
-        "```\n"
-        "希望这段代码对你有用！"
-    )
-    parsed = DefensiveParser.extract_and_parse_json(dirty_json_str)
-    assert parsed["action"] == "python_repl", "JSON Parsing Failed!"
-    print("[PASS] JSON Parser 成功剥离 Markdown 与无用前缀。\n")
-
-    # [Test 2] 验证 AST 零信任沙箱拦截
-    print("-> Test 2: AST Security Sandbox")
-    dangerous_code = "import os\nos.system('rm -rf /')"
-    try:
-        SecuritySandbox.execute(dangerous_code)
-        assert False, "AST Sandbox failed to intercept dangerous code!"
-    except PermissionError as e:
-        print(f"[PASS] AST Interceptor 成功拦截威胁: {str(e)}\n")
-
-    # [Test 3] 验证 Loop Fuse 保险丝机制
-    print("-> Test 3: Infinite Loop Fuse")
-    state = create_initial_state(max_iterations=3)
-    engine = AgentCoreEngine(state)
-    
-    mock_infinite_loop = [
-        '{"action": "python_repl", "code": "x = 1"}',
-        '{"action": "python_repl", "code": "y = 2"}',
-        '{"action": "python_repl", "code": "z = 3"}',
-        '{"action": "python_repl", "code": "a = 4"}',
-        '{"action": "python_repl", "code": "b = 5"}'
-    ]
-    
-    try:
-        engine.run_agent_loop(mock_infinite_loop)
-        assert False, "LoopFuseException was not triggered!"
-    except LoopFuseException as e:
-        print(f"[PASS] 保险丝已熔断: {str(e)}")
-        print(f"       状态安全隔离确认，共执行步数: {e.partial_state['current_step']}")
-
-    print("\n--- 所有核心架构测试已通过 (ALL TESTS PASSED) ---")
 
 if __name__ == "__main__":
-    run_all_tests()
+    unittest.main()

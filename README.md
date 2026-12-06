@@ -1,82 +1,99 @@
-# wuwanxunqiu-DataAnalysisAgent
+# DataAnalysisAgent
 
-> 📊 智能实验数据分析与可视化助手 —— 基于 LangGraph 与安全沙箱的企业级全栈多智能体系统
+面向科研和数据分析的本地 Streamlit 应用。上传 CSV、XLSX，或选择 PostgreSQL 数据源，用自然语言发起任务。LangGraph 依次组织规划、SQL 取数或 Python 执行、Critic 审核及 Markdown 报告生成。图表和报告保存在本地任务目录。
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![LangGraph](https://img.shields.io/badge/LangGraph-State_Machine-orange)](https://python.langchain.com/docs/langgraph)
-[![DeepSeek](https://img.shields.io/badge/LLM-DeepSeek_V4-brightgreen)](https://deepseek.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+## 主工作流
 
-## 📖 项目简介
+```mermaid
+flowchart LR
+    Planner --> Coder
+    Coder --> MCP["PostgreSQL MCP 取数"]
+    Coder --> Sandbox["Python 容器执行"]
+    MCP --> Critic
+    Sandbox --> Critic
+    Critic -->|修正或继续分析| Coder
+    Critic -->|分析完成| Reporter["生成 Markdown 报告"]
+```
 
-`wuwanxunqiu-DataAnalysisAgent` 是一个专为深度学习科研与复杂数据挖掘场景设计的自动化分析全栈智能体系统。它能够自动解析海量实验日志、提取核心指标、安全执行数据清洗代码，并最终生成具备严谨学术格式的 Markdown 分析报告与交互式可视化图表。
+Redis 保存 LangGraph 检查点。达到执行轮数上限或触发安全拦截时，图暂停执行，用户可以提交修复指令后继续。Qdrant 提供数据库 Schema 与已审核 SQL 经验的检索。
 
-本系统彻底摒弃了传统的单线 ReAct 循环，采用 **LangGraph 状态机架构** 实现 Planner、Coder 与 Critic 多智能体的协同流转。结合 Redis 持久化记忆与零信任代码沙箱，有效解决了大模型在复杂长流程分析中容易产生的逻辑失控、死循环以及宿主机越权风险。
+## 本地启动
 
+准备 Git、Python 3.12、Docker Engine 或 Docker Desktop（Linux 容器），以及 Docker Compose v2。PostgreSQL、Redis Stack 与 Qdrant 由 Compose 启动，Python 分析使用单独构建的容器镜像。
 
-## ✨ 核心工程亮点
-
-- **⚙️ DAG 状态机编排与异常熔断 (LangGraph & HOTL)**：将分析任务拆解为高维执行图，支持 `Planner -> Coder -> Critic -> Reporter` 的闭环多步推理与成果编译。内置 `exception_gateway_router` 智能异常断点网关，实时感知安全拦截、死循环或毁灭性数据操作（如 Drop/Delete）并触发物理挂起。通过引入 Redis Checkpointer 实现毫秒级断点续传与“异常驱动型人机协同（Exception-Driven HOTL）”，响应工业 AI 正式从 Copilot 副驾驶时代迈入 Autopilot 自主驾驶时代。
-- **🧬 混合检索与无监督自进化 (Hybrid RAG & RRF Fusion)**：突破传统纯语义检索对关键字不敏感的盲区，首创 **Dense (BGE离线语义) + Sparse (本地 BM25 稀疏词频) 双通道混合记忆池**。内置“业务停用词黑洞”与 $TF_{saturated}$ 词频饱和度函数，依托 Qdrant 原生 Prefetch 预查询与 **RRF (Reciprocal Rank Fusion 倒数排序融合)** 引擎，彻底根除 SQL 关键字混淆（如 MAX/MIN/COUNT 排他）与表别名失真。在 Critic 审批通过时静默沉淀 SQL 黄金三元组，实现 Zero-Shot 到 Few-Shot 的自主进化，系统“越用越聪明”。
-- **⚡ 懒加载管线与异步零冲突 (Lazy Loading & Pipe Isolation)**：针对多进程通信与高维模型加载的系统级竞态冲突，重构向量中枢为延迟懒加载单例（Lazy Loading Singleton）。实现模块导入 0ms 耗时，彻底杜绝主线程同步阻塞与 Python Asyncio 事件循环饥饿，保障 MCP 底层 Stdio 标准流管道在复杂数据库穿透任务中的毫秒级稳定通信。
-- **🛡️ 零信任安全沙箱 (Zero-Trust Sandbox)**：内置 `AST_Checker` 与 `python_repl` 工具，在执行 Python 代码前进行前置语法树校验（拦截 `os.system` 等高危网络/文件指令），并在运行时强制引入 Timeout 与 OOM 熔断机制。同时具备基于精确物理时间戳的图表资产自动探测捕获能力。
-- **🧠 记忆防腐蚀机制 (Context Anti-Corrosion)**：针对超长 DataFrame 输出与数千行报错 Traceback，独创记忆动态截断算法，将无效噪音过滤 90%，有效防止大模型上下文溢出（OOM）。
-- **👁️ 全链路可观测性 (AgentOps)**：原生集成 `LangSmith`，提供毫秒级的 Token 消耗监控与 Thought-Action 轨迹可视化追踪，为大模型 Prompt 调优提供底层数据支撑。
-- **🔌 企业级数据总线 (MCP Integration)**：基于 Anthropic 提出的标准化 Model Context Protocol 构建了意图驱动的数据网关。系统严格遵循“最小权限与数据隔离”原则，大模型仅能通过预定义的工具发起数据拉取请求，拉取后的数据被强制挂载至零信任沙箱目录再进行 Python 清洗，彻底杜绝了 SQL 注入与沙箱逃逸风险。
-
-## 🛠️ 全栈技术架构 (Tech Stack)
-
-本项目采用了现代化企业级 AI 应用标准架构，涵盖模型编排、RAG 检索增强、安全执行与交互前端：
-
-- **🧠 核心大脑与推理引擎**: 
-  - `DeepSeek-V4-Flash` (提供超高性价比的逻辑推理与代码生成能力)
-  - `LangGraph` (基于 DAG 状态机的可控多智能体工作流编排)
-- **🧬 混合 RAG 检索与记忆中枢 (Hybrid Memory & RAG)**: 
-  - `Qdrant (v1.8+)` (高性能向量数据库，深度应用 Prefetch 预检索与原生 RRF 倒数排序融合引擎)
-  - `HuggingFace (BAAI/bge-large-zh-v1.5)` (提供完全本地化的 1024 维高精度文本密集语义向量特征提取)
-  - `Jieba (Local BM25 Encoder)` (零依赖的本地中文稀疏关键词词频编码器，集成词频饱和度公式与停用词黑洞)
-  - `Redis / MemorySaver` (基于 LangGraph Checkpointer 实现断点续传与 HOTL 状态总线，支持版本断裂自适应兼容降级)
-- **⚙️ 数据总线与安全沙箱**: 
-  - `Model Context Protocol (MCP)` (标准化数据总线，实现 PostgreSQL 等企业库的安全隔离穿透)
-  - `Pandas` / `Matplotlib` (结构化数据处理与学术级图表渲染)
-  - `Python AST` (抽象语法树前置拦截) + `Local Sandbox` (防越权安全隔离执行自研沙箱)
-- **🚀 交互展示与全链路观测**:
-  - `Streamlit` (构建现代化 Data Agent 交互型前端 UI，支持流式 Markdown 与双列图文渲染)
-  - `LangSmith` (全链路 AgentOps 轨迹追踪与 Token 消耗监控)
-  - `Docker Compose` (基础基建微服务一键容器化部署)
-
-## 🚀 快速开始
-
-### 1. 前置环境要求
-- Python 3.10+ (强烈推荐使用 Conda 虚拟环境)
-- **Node.js (npm/npx)**: 必装项，用于底层启动官方 MCP 协议服务器。
-- **Docker & Docker Compose**: 必装项，用于一键拉起 Redis 状态总线、Qdrant 记忆中枢与 PostgreSQL 测试靶场。
-
-### 2. 获取代码与依赖安装
 ```bash
-# 克隆仓库并进入目录
-git clone [https://github.com/你的用户名/wuwanxunqiu-DataAnalysisAgent.git](https://github.com/你的用户名/wuwanxunqiu-DataAnalysisAgent.git)
-cd wuwanxunqiu-DataAnalysisAgent
+git clone https://github.com/wuwanxunqiu/DataAnalysisAgent.git
+cd DataAnalysisAgent
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+docker compose up -d --wait
+docker build -t dataanalysisagent-sandbox:local sandbox
+```
 
-# 创建并激活独立的虚拟环境
-conda create -n data_agent python=3.10 -y
-conda activate data_agent
+将 `.env.example` 复制为 `.env`。PowerShell 使用 `Copy-Item .env.example .env`，Bash 使用 `cp .env.example .env`。填写 `LLM_API_KEY`，并根据供应商设置 `LLM_MODEL_ID` 和 OpenAI 兼容的 `LLM_BASE_URL`。模板使用 DeepSeek Flash，包含 Compose 演示库和本地服务地址。
 
-# 安装核心依赖
-pip install -r requirements.txt
-
-# 配置环境变量 (请在 .env 中填入必需的 API Key)
-cp .env.example .env
-
-### 3. 基础设施启动 (状态总线与记忆中枢)
-本项目依赖 Redis 作为状态机的持久化 Checkpointer，并依托 Qdrant 构建长效 RAG 记忆。
 ```bash
-# 在项目根目录首次拉起所有底层基础设施
-docker-compose up -d
-
-# 注：日常开发中，若容器未被销毁，仅需执行 `docker-compose start` 唤醒即可保留所有数据。
-# 执行记忆预热脚本首次运行或表结构变更时执行
 python init_schema_pool.py
+python -m streamlit run app.py --server.address 127.0.0.1
+```
 
-# 启动基于 Streamlit 的 AgentOps 控制台
-streamlit run app.py
+Schema 初始化通过真实 MCP 查询获取表与列定义，再将 Schema 写入 Qdrant。首次需要下载约 1.3 GB 的 `BAAI/bge-large-zh-v1.5` 模型。离线环境可设置 `BGE_MODEL_PATH` 指向完整模型目录。仅做文件分析时可以跳过 Schema 初始化。数据库结构变化后重新运行初始化脚本。
+
+## 完成一次分析
+
+1. 打开 Streamlit 显示的本地地址，选择 **上传文件**，上传 `data/company_staff.csv`。
+2. 输入“按 department 统计人数、平均 salary，打印统计表并绘制平均薪资柱状图”，选择报告语言，点击 **启动分析**。
+3. 在 **运行轨迹** 查看规划、Python 执行与审核。报告生成后，页面自动切到 **分析报告**，显示 Markdown 和图表。
+
+验证数据库路径时，选择 **PostgreSQL** 并输入“从 company_staff 查询各部门人数和平均薪资，用 Python 打印结果并绘制柱状图”。MCP 取数保存为任务目录内的 CSV，后续 Python 步骤读取该文件。
+
+任务链接中的 `task` 参数对应检查点。暂停时，在 **运行轨迹** 提交修复指令或终止。应用重启后，只要 Redis 和 `.runs/` 中的文件还在，就可以重新打开任务地址。一次性本地运行可以从 `.env` 移除 `REDIS_URL`，并清除同名环境变量，使用进程内检查点。
+
+## 升级与排错
+
+- 从初始版本升级时，在现有 `.env` 中核对 PostgreSQL 连接账号和数据库，并重新运行 `python init_schema_pool.py`。旧 PostgreSQL 卷会保留已有数据，演示表只在空卷初始化时导入。需要保留旧库时，可以为新版使用独立的 Compose 项目和卷。两套环境使用相同端口时，先停止当前占用端口的服务。
+- 如果 Streamlit 报告沙箱镜像不可用，检查 Docker 是否正在运行，并重新执行上面的镜像构建命令。如果数据库查询或 Schema 初始化失败，先用 `docker compose ps` 检查服务状态，再核对 `MCP_POSTGRES_URL` 和数据库权限。
+- 运行 `docker compose stop` 可停止相关服务并保留数据。保留 `.runs/` 可继续使用现有报告和任务文件。
+
+## 执行与存储
+
+- Python 代码先经过 AST 检查，再在无网络、受 CPU、内存、进程数量和执行时间限制的非 root 容器中运行。容器只挂载当次任务文件的临时副本，工作空间和运行记录位于忽略提交的 `.runs/`。
+- PostgreSQL 工具只接收单条只读 SELECT，经本地 stdio MCP 服务的只读事务执行。单次最多返回 10,000 行。连接自有数据库时请使用独立只读账号，仅授予所需表或视图的查询权限。演示账号只用于本地 Compose。
+- Schema 和 SQL 经验分别保存在 Qdrant 中。Dense 使用 BGE，稀疏召回使用 Jieba、BM25 词频和 Qdrant IDF，Qdrant 通过 Prefetch 和 RRF 融合。SQL 取数执行成功、有结果且通过 Critic 后才写入经验库。数据库切换时设置独立的 `QDRANT_COLLECTION_PREFIX`。
+- 模型服务会收到任务指令、相关 Schema、样例和分析观测。只把有权限发送的数据交给配置的模型服务。LangSmith 追踪可通过 `LANGSMITH_TRACING` 自行启用。
+- 应用面向本机和可信使用环境。Streamlit 和示例数据库服务绑定回环地址。对外提供服务前，需要单独设计身份认证、访问授权与多用户隔离。
+
+## 验证与评测
+
+`python -m unittest -v` 运行基础测试。服务启动后可以启用集成测试。真实模型闭环还需要已配置的模型服务、Redis 和 Qdrant，并会发起模型请求。
+
+```bash
+# Bash
+DATAAGENT_INTEGRATION=1 python -m unittest -v
+DATAAGENT_INTEGRATION=1 DATAAGENT_LIVE_TEST=1 python -m unittest -v
+```
+
+```powershell
+$env:DATAAGENT_INTEGRATION = "1"
+python -m unittest -v
+$env:DATAAGENT_LIVE_TEST = "1"
+python -m unittest -v
+```
+
+运行消融评测并保留逐题记录。
+
+```bash
+python ablation_benchmark.py --retrieval --out .runs/retrieval.jsonl
+python ablation_benchmark.py --sql --out .runs/sql.jsonl
+python ablation_benchmark.py --context --out .runs/context.jsonl
+```
+
+`--sql` 和 `--context` 使用真实模型请求。每次提供新的输出路径，脚本保留题目级结果、模型返回及可用的实际 Token 用量。指标口径、验证结果和已知限制见 [优化记录](OPTIMIZATION.md)。
+
+| 评测指标 | 对照组 | 实验组 |
+| --- | ---: | ---: |
+| Schema Top-3 至少命中一张相关表 | 13/14 | 14/14 |
+| Text-to-SQL 首轮执行结果正确 | 9/10 | 9/10 |
+| 4 个配对任务的平均单轮 Prompt Token | 2,249.5 | 587.75（下降 73.9%） |
