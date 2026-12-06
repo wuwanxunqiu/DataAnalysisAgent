@@ -19,3 +19,10 @@ data/*.md
 data/temp_mcp_data.csv
 data/department_avg_salary.csv
 ablation_benchmark_results*.csv
+/ablation_benchmark.py
+/benchmarks/
+/OPTIMIZATION.md
+/data/benchmark_dataset.py
+/data/benchmark_reference.py
+/data/test.txt
+/data/train.csv
